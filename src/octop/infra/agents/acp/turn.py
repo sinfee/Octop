@@ -23,6 +23,7 @@ _FILES_NAME = "octop-files"
 _CRON_NAME = "octop-cron"
 _MEMORY_NAME = "octop-memory"
 _PLUGINS_NAME = "octop-plugins"
+_TEAM_WORKSPACE_NAME = "octop-team-workspace"
 _LOOPBACK_NAMES = {
     _KNOWLEDGE_NAME,
     _AGENTS_NAME,
@@ -30,6 +31,7 @@ _LOOPBACK_NAMES = {
     _CRON_NAME,
     _MEMORY_NAME,
     _PLUGINS_NAME,
+    _TEAM_WORKSPACE_NAME,
 }
 
 _SCOPES: dict[str, KnowledgeScope] = {}
@@ -148,6 +150,83 @@ def _tool_limit_note(specs: dict[str, Any], locale: str) -> str | None:
     return "\n".join(lines) if lines else None
 
 
+def _team_workspace_note(
+    manager: Any,
+    cfg: dict[str, Any],
+    locale: str,
+    *,
+    deliver: bool,
+    restrict_shared_assets: bool = False,
+) -> tuple[str, str] | None:
+    """URL and prompt note for the host workspace, or ``None`` when unset."""
+    from octop.infra.agents.acp.team_workspace_mcp import (
+        TeamWorkspaceScope,
+        retain_team_workspace_scope,
+    )
+    from octop.infra.agents.teams.file_target import (
+        BRIDGE_TARGET_KEY,
+        DIR_KEY,
+        HOST_KEY,
+        MEMBER_KEY,
+        MOUNTS_KEY,
+        capability_enabled,
+        file_target_briefing,
+    )
+    from octop.infra.connectors.builder import team_workspace_mcp_url
+
+    directory = cfg.get(DIR_KEY)
+    if not isinstance(directory, str) or not directory.strip():
+        return None
+    execute = capability_enabled(cfg, "execute")
+    bridge_id = cfg.get(BRIDGE_TARGET_KEY)
+    host_id = cfg.get(HOST_KEY)
+    member_id = cfg.get(MEMBER_KEY)
+    raw_mounts = cfg.get(MOUNTS_KEY)
+    mounts = (
+        tuple(str(item).strip() for item in raw_mounts if isinstance(item, str) and item.strip())
+        if isinstance(raw_mounts, list)
+        else ()
+    )
+    member = member_id.strip() if isinstance(member_id, str) else ""
+    local = isinstance(bridge_id, str) and bool(bridge_id.strip())
+    if local:
+        scope = TeamWorkspaceScope(
+            host_agent_id="",
+            directory=directory.strip(),
+            execute=execute,
+            bridge_target_id=str(bridge_id).strip(),
+            deliver=deliver,
+            member_agent_id=member,
+            mounts=mounts,
+            restrict_shared_assets=restrict_shared_assets,
+        )
+    elif isinstance(host_id, str) and host_id.strip():
+        scope = TeamWorkspaceScope(
+            host_agent_id=host_id.strip(),
+            directory=directory.strip(),
+            execute=execute,
+            deliver=deliver,
+            member_agent_id=member,
+            mounts=mounts,
+            restrict_shared_assets=restrict_shared_assets,
+        )
+    else:
+        return None
+    token = retain_team_workspace_scope(scope)
+    url = team_workspace_mcp_url(config=manager._config, token=token)
+    if not url:
+        return None
+    return url, file_target_briefing(
+        locale,
+        directory.strip(),
+        execute=execute,
+        managed=True,
+        local=local,
+        deliver=deliver,
+        mounts=list(mounts),
+    )
+
+
 def _send_file_note(locale: str) -> str:
     if locale.lower().startswith("zh"):
         return "要把文件发给用户时，调用 send_file_to_user，传入工作区里已有的文件路径。"
@@ -181,7 +260,10 @@ def _cron_note(locale: str, timezone_name: str) -> str:
             "cronjob_update、cronjob_delete。"
             "不要调用 CronCreate、CronDelete、CronList：那些只存在于当前会话，不会出现在任务列表里。"
             f"日程按 {timezone_name} 解释。"
-            "固定提醒用 task_type=text；重复用 trigger=cron:五段表达式或 interval:秒数；"
+            "固定提醒用 task_type=text；需要每次查询或执行操作时用 task_type=agent。"
+            "智能体任务要跳过本次审批时 allow_all=true，不会改对话里已保存的放通，"
+            "对话里已有的放通也不作用于这次定时执行。"
+            "重复用 trigger=cron:五段表达式或 interval:秒数；"
             "一次性用 trigger=date:带时区的 ISO 时间。"
         )
     clock = f"The current time is {now} ({timezone_name}). " if now else ""
@@ -192,7 +274,10 @@ def _cron_note(locale: str, timezone_name: str) -> str:
         "Do not call CronCreate, CronDelete, or CronList: those live only in this session "
         "and never appear in the task list. "
         f"Interpret schedules in {timezone_name}. "
-        "Use task_type=text for a fixed reminder; "
+        "Use task_type=text for a fixed reminder, or task_type=agent when each run must act. "
+        "Set allow_all=true on an agent job to skip approval for that run only; "
+        "it does not change the conversation's saved approval setting, and a saved "
+        "conversation bypass does not apply to the run. "
         "trigger=cron:<5 fields> or interval:<seconds> to repeat; "
         "trigger=date:<ISO with offset> to run once."
     )
@@ -376,11 +461,46 @@ async def managed_mcp_specs(
         note, agents = None, None
     if agents is not None:
         specs[_AGENTS_NAME] = agents
-    if _enabled(disabled, MANAGED_FILE_TOOLS):
+    from octop.infra.agents.security.shared_asset_guard import (  # noqa: PLC0415
+        is_shared_non_owner_user,
+    )
+    from octop.infra.agents.teams.file_target import HOST_KEY  # noqa: PLC0415
+
+    user_repo = getattr(getattr(manager, "_repos", None), "user_repo", None)
+    restrict_shared = is_shared_non_owner_user(
+        user_id,
+        owner_user_id=getattr(row, "user_id", None),
+        user_repo=user_repo,
+    )
+    team_restrict = restrict_shared
+    if not team_restrict:
+        host_id = cfg.get(HOST_KEY)
+        if isinstance(host_id, str) and host_id.strip():
+            get_row = getattr(manager, "get_row", None)
+            host_row = get_row(host_id.strip()) if callable(get_row) else None
+            if host_row is not None:
+                team_restrict = is_shared_non_owner_user(
+                    user_id,
+                    owner_user_id=getattr(host_row, "user_id", None),
+                    user_repo=user_repo,
+                )
+
+    send_enabled = bool(_enabled(disabled, MANAGED_FILE_TOOLS))
+    workspace_note = _team_workspace_note(
+        manager,
+        cfg,
+        locale,
+        deliver=send_enabled,
+        restrict_shared_assets=team_restrict,
+    )
+    if send_enabled and workspace_note is None:
         _attach(
             specs,
             _FILES_NAME,
-            files_mcp_url(config=manager._config, token=retain_file_scope(agent_id)),
+            files_mcp_url(
+                config=manager._config,
+                token=retain_file_scope(agent_id, restrict_shared_assets=restrict_shared),
+            ),
         )
     cron_tools = _enabled(disabled, MANAGED_CRON_TOOLS)
     if user_id is not None and cron_tools and getattr(manager, "_cron_manager", None) is not None:
@@ -423,9 +543,12 @@ async def managed_mcp_specs(
                 token=retain_plugin_scope(agent_id, plugin_tool_names),
             ),
         )
-    if _enabled(disabled, MANAGED_FILE_TOOLS):
+    if send_enabled and workspace_note is None:
         file_note = _send_file_note(locale)
         note = f"{note}\n{file_note}" if note else file_note
+    if workspace_note is not None:
+        _attach(specs, _TEAM_WORKSPACE_NAME, workspace_note[0])
+        note = f"{note}\n{workspace_note[1]}" if note else workspace_note[1]
     if _CRON_NAME in specs:
         cron_note = _cron_note(locale, _server_timezone(manager))
         note = f"{note}\n{cron_note}" if note else cron_note
@@ -439,6 +562,9 @@ async def managed_mcp_specs(
 
 async def attach_managed_turn(manager: Any, agent_id: str, request: dict[str, Any]) -> None:
     """Put this turn's MCP specs and @ note on ``request`` for the harness."""
+    from octop.infra.agents.teams.file_target_guard import install_file_target_guards
+
+    install_file_target_guards()
     extras = await managed_mcp_specs(manager, agent_id, request)
     if extras is None:
         return
